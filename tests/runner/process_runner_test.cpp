@@ -311,3 +311,41 @@ TEST(ProcessRunner, ReportsSignalTermination) {
     // External kill via cgroup.kill uses SIGKILL
     EXPECT_EQ(result.signal_number, SIGKILL);
 }
+
+TEST(ProcessRunner, NaturalCompletionWinsBeforeTimeout) {
+    ProcessRunner runner;
+
+    const ExecutionConfig fast_deadline{
+        .limit = ExecutionLimits{
+            .cpu_limit = std::chrono::seconds(1),
+            .wall_limit = std::chrono::milliseconds(50),
+            .memory_limit = std::size_t(1ULL * 1024 * 1024 * 1024)
+        }
+    };
+
+    ExecutionResult result = runner.run(
+        getFixturePath("exit_zero"),
+        {},
+        "",
+        fast_deadline
+    );
+
+    EXPECT_EQ(result.exit_code, 0);
+    EXPECT_EQ(result.status, ExecutionStatus::Completed);
+    EXPECT_EQ(result.state, ExecutionState::Finished);
+    EXPECT_FALSE(result.wall_time_limit_exceeded);
+}
+
+TEST(ProcessRunner, SeccompRejectsForbiddenSyscall) {
+    ProcessRunner runner;
+
+    ExecutionResult result = runner.run(
+        getFixturePath("forbidden_syscall"),
+        {},
+        "",
+        config
+    );
+
+    EXPECT_TRUE(result.terminated_by_signal);
+    EXPECT_EQ(result.signal_number, SIGSYS);
+}

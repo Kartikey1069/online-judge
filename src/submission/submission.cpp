@@ -3,8 +3,6 @@
 #include "judge/judge.hpp"
 #include "runner/process_runner.hpp"
 #include "compiler/compiler.hpp"
-
-
 #include <filesystem>
 
 SubmissionResult SubmissionService::evaluate(const std::string& solution_path,const TestSuite& testsuite,const ExecutionConfig& config){

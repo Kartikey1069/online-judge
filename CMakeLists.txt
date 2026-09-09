@@ -91,6 +91,11 @@ add_executable(
     tests/fixtures/terminate_by_signal.cpp
 )
 
+add_executable(
+    fixture_forbidden_syscall
+    tests/fixtures/forbidden_syscall.cpp
+)
+
 add_library(
     oj_core
     src/runner/process_runner.cpp

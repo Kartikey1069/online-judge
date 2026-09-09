@@ -137,11 +137,10 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
     auto start_time = std::chrono::steady_clock::now();
 
     const auto deadline = start_time + config.limit.wall_limit;
-    std::cerr << "ProcessRunner before fork: uid=" << getuid()
-          << " gid=" << getgid() << '\n';
+
 
     pid_t supervisor_pid = fork();
-    
+
     if(supervisor_pid==-1){
         close(control_socket[0]);
         close(control_socket[1]);
@@ -159,9 +158,8 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
         return result;
     }
     else if(supervisor_pid==0){
-        std::cerr << "Supervisor after fork: uid=" << getuid()
-              << " gid=" << getgid() << '\n';
-        
+
+
         close(control_socket[0]);
         
         close(stdout_pipe[0]);
@@ -190,6 +188,8 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
         
         if(!setup.success){
             perror("sanbox failed");
+            sandbox.cleanupCgroup();
+            sandbox.cleanupRoot();
             _exit(EXIT_FAILURE);
         }
         
@@ -197,7 +197,7 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
         
 
         if(process.host_pid <= 0) {
-            if (!sandbox.cleanupCgroup()) {
+            if (!sandbox.cleanupCgroup() || !sandbox.cleanupRoot()) {
                 close(control_socket[1]);
                 _exit(EXIT_FAILURE);
             }
@@ -256,6 +256,8 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
                 poll_fds[1].fd = -1;
             }
 
+            sandbox.cleanupCgroup();
+            sandbox.cleanupRoot();
             close(control_fd);
 
             _exit(EXIT_FAILURE);
@@ -286,31 +288,6 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
                 cleanup_supervisor_failure(termination_requested);
             }
 
-            if(poll_result > 0 &&  (poll_fds[0].revents & POLLIN)) {
-
-
-                SandboxMessageHeader header {};
-                if(!read_all(control_fd,&header,sizeof(header))) {
-                    cleanup_supervisor_failure(termination_requested);
-                }
-
-                if(header.type == SandboxMessageType::Terminate) {
-                    if(header.payload_size != 0) {
-                        cleanup_supervisor_failure(termination_requested);
-                    }
-
-                    if(!termination_requested) {
-                        if(!sandbox.terminate()) {
-                            cleanup_supervisor_failure(true);
-                        }
-                        termination_requested = true;
-                    }
-                }
-                else{
-                    cleanup_supervisor_failure(termination_requested);
-                }
-            }    
-
             if (startup_status_open && (poll_fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
 
                 SandboxSetupFailedPayload failure{};
@@ -320,15 +297,8 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
                     read_status_pipe(process.status_fd, failure, forwarded_wait_status);
 
                 if (read_result == StatusPipeReadResult::WaitStatus) {
-                    // Child A forwarded Child B's real wait_status.
-                    // This is needed on WSL2 where SIGKILL on PID 1 in a
-                    // user-namespace becomes exit_group(0), losing signal info.
-                    // We record it now; the supervisor's own wait4 result will
-                    // be overridden with this value when the child exits.
                     forwarded_child_status = forwarded_wait_status;
                     has_forwarded_status = true;
-                    // Don't close the pipe yet — Child A will close it
-                    // after writing, producing EOF which we handle below.
                 }
 
                 if (read_result == StatusPipeReadResult::Payload) {
@@ -350,6 +320,8 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
                         close(control_fd);
                         _exit(EXIT_FAILURE);
                     }
+
+                    sandbox.cleanupRoot();
 
                     const bool sent = send_message(
                         control_fd,
@@ -380,6 +352,40 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
                     cleanup_supervisor_failure(termination_requested);
                 }
             }
+
+            if(poll_result > 0 &&  (poll_fds[0].revents & POLLIN)) {
+
+
+                SandboxMessageHeader header {};
+                if(!read_all(control_fd,&header,sizeof(header))) {
+                    cleanup_supervisor_failure(termination_requested);
+                }
+
+                if(header.type == SandboxMessageType::Terminate) {
+                    if(header.payload_size != 0) {
+                        cleanup_supervisor_failure(termination_requested);
+                    }
+
+                    if(!termination_requested) {
+                        if(!sandbox.terminate()) {
+                            cleanup_supervisor_failure(true);
+                        }
+                        termination_requested = true;
+                    }
+                }
+                else{
+                    cleanup_supervisor_failure(termination_requested);
+                }
+            }
+
+            if (!termination_requested && !submission_finished &&
+                std::chrono::steady_clock::now() >= deadline) {
+                const bool sent = send_message(control_fd, SandboxMessageType::Terminate, nullptr, 0);
+                if (!sent) {
+                    cleanup_supervisor_failure(termination_requested);
+                }
+                termination_requested = true;
+            }
             
             do{
                 int raw_status = 0;
@@ -403,6 +409,7 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
                     close(control_fd);
                     _exit(EXIT_FAILURE);
                 }
+                sandbox.cleanupRoot();
             }
         }
        
@@ -484,18 +491,24 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
     auto cleanup_execution_cgroup = [&]() -> bool {
         const std::string path = execution_cgroup_path();
 
-        if (access(path.c_str(), F_OK) == -1) {
-            return true;
-        }
-
-        if (rmdir(path.c_str()) == -1) {
-            if (errno == EPERM || errno == EACCES || errno == ENOENT) {
+        constexpr int cleanup_attempts = 5;
+        for (int attempt = 0; attempt < cleanup_attempts; ++attempt) {
+            if (rmdir(path.c_str()) == 0) {
                 return true;
             }
-            return false;
+
+            if (errno == ENOENT || errno == EPERM || errno == EACCES) {
+                return true;
+            }
+
+            if (errno != EBUSY) {
+                return false;
+            }
+
+            usleep(10000);
         }
 
-        return true;
+        return false;
     };
     auto kill_execution_cgroup = [&]() -> bool {
         const std::string path =
@@ -892,42 +905,28 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
 
     while (!submission_finished || stdin_open ||stdout_open || stderr_open ) {
         const auto now = std::chrono::steady_clock::now();
-        if(!submission_finished && !termination_requested && now>=deadline) {
-            const bool sent = send_message(control_socket[0],SandboxMessageType::Terminate,nullptr,0);
 
-            if(!sent) {
-                cleanup_after_failure();
-                return result;
-            }
-
-            termination_requested = true;
-            result.wall_time_limit_exceeded = true;
-            if(stdin_open) {
-                close(stdin_pipe[1]);
-                stdin_open = false; 
-                fds[0].fd = -1;
-            }
-        }
-
-       
         int timeout = 0;
-        
+
+        if (control_channel_open && (fds[3].revents & (POLLIN | POLLERR | POLLHUP))) {
+            // Control messages take precedence here. A natural completion message
+            // from the supervisor must be processed before we decide to expire the
+            // wall clock, otherwise a completed process can be misclassified as timed out.
+        }
 
         if(!submission_finished) {
             if(termination_requested) {
                 timeout = 10;
             }
             else{
-                if( now >= deadline){
+                const auto remaining = std::chrono::duration_cast <std::chrono::milliseconds>(deadline - now);
+                timeout = static_cast<int>(remaining.count());
+                if (timeout < 0) {
                     timeout = 0;
-                }
-                else{
-                    const auto remaining = std::chrono::duration_cast <std::chrono::milliseconds>(deadline - now); 
-                    timeout = static_cast<int>(remaining.count());
                 }
             }
         }
-        
+
         if (submission_finished &&
             !stdin_open &&
             !stdout_open &&
@@ -1040,7 +1039,24 @@ ExecutionResult ProcessRunner::run(const std::string& executable_path,const std:
                 return result;
             }
         }
-        
+
+        if (!submission_finished && !termination_requested &&
+            std::chrono::steady_clock::now() >= deadline) {
+            const bool sent = send_message(control_socket[0], SandboxMessageType::Terminate, nullptr, 0);
+            if (!sent) {
+                const bool cleanup_ok = cleanup_after_failure();
+                result.status = cleanup_ok ? ExecutionStatus::RunnerFailure : ExecutionStatus::SandboxFailure;
+                return result;
+            }
+
+            termination_requested = true;
+            result.wall_time_limit_exceeded = true;
+            if (stdin_open) {
+                close(stdin_pipe[1]);
+                stdin_open = false;
+                fds[0].fd = -1;
+            }
+        }
         
         if(stdin_open && (fds[0].revents & (POLLHUP | POLLERR))) {
             close(stdin_pipe[1]);

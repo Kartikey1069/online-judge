@@ -45,6 +45,8 @@ public:
     bool cleanupMounts();
     bool cleanupRoot();
     SandboxSetupResult addProcessToCgroup(pid_t pid);
+    bool configureCgroupLimits(const SandboxExecutionSpec& spec);
+    bool installSeccompFilter();
 
 private:
     const SandboxConfig& config_;
