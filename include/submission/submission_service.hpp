@@ -1,11 +1,13 @@
 #pragma once 
 
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "common/execution_config.hpp"
@@ -24,6 +26,22 @@ struct SubmissionJob {
     SubmissionRequest request{};
     ExecutionState state = ExecutionState::Created;
     SubmissionResult result{};
+};
+
+enum class SubmissionLifecycleState {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Rejected,
+    Cancelled
+};
+
+struct SubmissionRecord {
+    std::string id;
+    SubmissionLifecycleState state = SubmissionLifecycleState::Queued;
+    std::optional<SubmissionResult> result;
+    std::string error_code;
 };
 
 class SubmissionQueue {
@@ -108,10 +126,28 @@ private:
     std::size_t max_pending_;
 };
 
-class SubmissionService{
+class SubmissionService {
+public:
+    explicit SubmissionService(std::size_t queue_capacity = 0, std::size_t worker_count = 1);
 
-    public:
-       SubmissionResult evaluate(const std::string& solution_path,const TestSuite& testsuite,const ExecutionConfig& config);
+    SubmissionResult evaluate(
+        const std::string& solution_path,
+        const TestSuite& testsuite,
+        const ExecutionConfig& config
+    );
+
+    SubmissionRecord submit(const SubmissionRequest& request);
+    std::optional<SubmissionRecord> lookup(const std::string& submission_id) const;
+    bool processNext();
+    std::size_t pendingCount() const;
+
+private:
+    static std::string makeSubmissionId(std::uint64_t numeric_id);
+
+    SubmissionQueue queue_;
+    std::size_t worker_count_;
+    mutable std::mutex records_mutex_;
+    std::unordered_map<std::string, SubmissionRecord> records_;
 };
 
 class SubmissionWorker {

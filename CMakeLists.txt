@@ -31,8 +31,16 @@ add_executable(
     tests/judge/judge_test.cpp
     tests/runner/process_runner_test.cpp
     tests/runner/execution_scheduler_test.cpp
+    tests/service/submission_service_test.cpp
+    tests/service/submission_api_test.cpp
+    tests/service/http_server_test.cpp
     tests/support/fixture.cpp
     tests/testrunner/testrunner_test.cpp
+)
+
+add_executable(
+    oj_server
+    src/api/server_main.cpp
 )
 
 add_executable(
@@ -102,6 +110,8 @@ add_library(
     src/judge/judge.cpp
     src/verdict/verdict.cpp
     src/submission/submission.cpp
+    src/api/submission_api.cpp
+    src/api/http_server.cpp
     src/compiler/compiler.cpp
     src/testrunner/testrunner.cpp
     src/testcase/testsuite.cpp
@@ -114,6 +124,12 @@ target_link_libraries(
     oj_runner 
     PRIVATE
     oj_core 
+)
+
+target_link_libraries(
+    oj_server
+    PRIVATE
+    oj_core
 )
 
 target_link_libraries(
