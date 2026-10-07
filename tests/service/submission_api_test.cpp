@@ -11,7 +11,7 @@ ApiResponse post(SubmissionApi& api, const std::string& body) {
 }
 
 TEST(SubmissionApi, AcceptsSubmissionAndReturnsLocationData) {
-    SubmissionService service(4, 1);
+    SubmissionService service(4);
     SubmissionApi api(service);
 
     const auto response = post(api, R"({"source_path":"/tmp/submission.cpp"})");
@@ -22,7 +22,7 @@ TEST(SubmissionApi, AcceptsSubmissionAndReturnsLocationData) {
 }
 
 TEST(SubmissionApi, RejectsMalformedAndWrongContentTypeRequests) {
-    SubmissionService service(4, 1);
+    SubmissionService service(4);
     SubmissionApi api(service);
 
     EXPECT_EQ(post(api, "not-json").status_code, 400);
@@ -30,7 +30,7 @@ TEST(SubmissionApi, RejectsMalformedAndWrongContentTypeRequests) {
 }
 
 TEST(SubmissionApi, ReturnsStableNotFoundError) {
-    SubmissionService service(4, 1);
+    SubmissionService service(4);
     SubmissionApi api(service);
 
     const auto response = api.handle("GET", "/submissions/missing", "", "");
@@ -40,7 +40,7 @@ TEST(SubmissionApi, ReturnsStableNotFoundError) {
 }
 
 TEST(SubmissionApi, EnforcesPayloadLimit) {
-    SubmissionService service(4, 1);
+    SubmissionService service(4);
     SubmissionApi api(service, 4);
 
     const auto response = post(api, "12345");

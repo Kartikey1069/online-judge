@@ -7,14 +7,13 @@ namespace {
 
 std::string stateName(SubmissionLifecycleState state) {
     switch (state) {
-    case SubmissionLifecycleState::Queued: return "QUEUED";
-    case SubmissionLifecycleState::Running: return "RUNNING";
+    case SubmissionLifecycleState::Queued:    return "QUEUED";
+    case SubmissionLifecycleState::Running:   return "RUNNING";
     case SubmissionLifecycleState::Completed: return "COMPLETED";
-    case SubmissionLifecycleState::Failed: return "FAILED";
-    case SubmissionLifecycleState::Rejected: return "REJECTED";
-    case SubmissionLifecycleState::Cancelled: return "CANCELLED";
+    case SubmissionLifecycleState::Failed:    return "FAILED";
+    case SubmissionLifecycleState::Rejected:  return "REJECTED";
     }
-    return "FAILED";
+    return "UNKNOWN";
 }
 
 bool isWhitespace(char value) {

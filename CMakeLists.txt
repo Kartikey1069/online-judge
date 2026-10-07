@@ -34,6 +34,7 @@ add_executable(
     tests/service/submission_service_test.cpp
     tests/service/submission_api_test.cpp
     tests/service/http_server_test.cpp
+    tests/service/submission_e2e_test.cpp
     tests/support/fixture.cpp
     tests/testrunner/testrunner_test.cpp
 )

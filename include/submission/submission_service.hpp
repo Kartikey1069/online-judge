@@ -1,12 +1,15 @@
-#pragma once 
+#pragma once
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -15,28 +18,40 @@
 #include "submission/submission_result.hpp"
 #include "testcase/testsuite.hpp"
 
+// ---------------------------------------------------------------------------
+// Domain types
+// ---------------------------------------------------------------------------
+
 struct SubmissionRequest {
     std::string solution_path;
     TestSuite testsuite;
     ExecutionConfig config;
 };
 
+/// Internal queue job.  Carries the request and a pre-formed string id so that
+/// the worker never needs to call makeSubmissionId() itself.
 struct SubmissionJob {
-    std::uint64_t submission_id = 0;
-    SubmissionRequest request{};
-    ExecutionState state = ExecutionState::Created;
-    SubmissionResult result{};
+    std::string id;               // "submission-<numeric>"
+    SubmissionRequest request;
 };
 
+/// The lifecycle state observable through GET /submissions/{id}.
+///
+/// Legal transitions:
+///   (insert) -> QUEUED -> RUNNING -> COMPLETED
+///                                 -> FAILED      (worker exception)
+///
+/// REJECTED is never inserted into the registry.  It is returned inline by
+/// submit() as a sentinel so the HTTP layer can map it to 503.
 enum class SubmissionLifecycleState {
     Queued,
     Running,
     Completed,
     Failed,
-    Rejected,
-    Cancelled
+    Rejected   // sentinel only — never stored in registry
 };
 
+/// The registry record visible through the API.
 struct SubmissionRecord {
     std::string id;
     SubmissionLifecycleState state = SubmissionLifecycleState::Queued;
@@ -44,67 +59,73 @@ struct SubmissionRecord {
     std::string error_code;
 };
 
+// ---------------------------------------------------------------------------
+// SubmissionQueue  (M12.6.3 — blocking queue)
+// ---------------------------------------------------------------------------
+
+/// Thread-safe, bounded, blocking FIFO queue for submission jobs.
+///
+/// Blocking dequeue:
+///   waitAndDequeue() blocks until a job is available or shutdown() is called.
+///
+/// Bounded admission:
+///   tryEnqueue() returns false when capacity is exhausted.
+///
+/// Shutdown:
+///   shutdown() wakes all blocked waitAndDequeue() callers so that worker
+///   threads can observe the stop flag and exit their loops.
 class SubmissionQueue {
 public:
-    explicit SubmissionQueue(std::size_t max_pending = 0) : max_pending_(max_pending) {}
+    explicit SubmissionQueue(std::size_t max_pending = 0)
+        : max_pending_(max_pending) {}
 
-    SubmissionJob enqueue(const SubmissionRequest& request) {
-        std::lock_guard<std::mutex> lock(mutex_);
+    // Non-copyable, non-movable (condition_variable is not movable).
+    SubmissionQueue(const SubmissionQueue&) = delete;
+    SubmissionQueue& operator=(const SubmissionQueue&) = delete;
 
-        SubmissionJob job{};
-        job.submission_id = std::hash<std::string>{}(request.solution_path) ^
-            static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-        job.request = request;
-        job.state = ExecutionState::Created;
-        queue_.push_back(job);
-        return job;
-    }
-
-    std::optional<SubmissionJob> tryEnqueue(const SubmissionRequest& request) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (max_pending_ != 0 && queue_.size() >= max_pending_) {
-            return std::nullopt;
+    /// Attempt to enqueue a job.  Returns false if the queue is full.
+    /// Notifies one waiting worker on success.
+    bool tryEnqueue(SubmissionJob job) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (shutdown_) return false;
+            if (max_pending_ != 0 && queue_.size() >= max_pending_) {
+                return false;
+            }
+            queue_.push_back(std::move(job));
         }
-
-        SubmissionJob job{};
-        job.submission_id = std::hash<std::string>{}(request.solution_path) ^
-            static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-        job.request = request;
-        job.state = ExecutionState::Created;
-        queue_.push_back(job);
-        return job;
+        cv_.notify_one();
+        return true;
     }
 
-    bool tryDequeue(SubmissionJob& job) {
-        std::lock_guard<std::mutex> lock(mutex_);
+    /// Block until a job is available or shutdown is requested.
+    ///
+    /// Returns true and writes the job into |out| when work is available.
+    /// Returns false when shutdown has been requested (|out| is unmodified).
+    bool waitAndDequeue(SubmissionJob& out) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return !queue_.empty() || shutdown_; });
         if (queue_.empty()) {
+            // shutdown_ is set and queue is drained
             return false;
         }
-
-        job = queue_.front();
+        out = std::move(queue_.front());
         queue_.pop_front();
         return true;
     }
 
-    void complete(const SubmissionJob& job) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        completed_.push_back(job);
+    /// Signal all blocked workers to wake up and check the shutdown flag.
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            shutdown_ = true;
+        }
+        cv_.notify_all();
     }
 
-    bool cancel(std::uint64_t submission_id) {
+    bool isShutdown() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (auto iterator = queue_.begin(); iterator != queue_.end(); ++iterator) {
-            if (iterator->submission_id != submission_id) {
-                continue;
-            }
-
-            SubmissionJob cancelled = *iterator;
-            cancelled.state = ExecutionState::Cancelled;
-            queue_.erase(iterator);
-            completed_.push_back(cancelled);
-            return true;
-        }
-        return false;
+        return shutdown_;
     }
 
     std::size_t pendingCount() const {
@@ -112,110 +133,105 @@ public:
         return queue_.size();
     }
 
-    std::vector<SubmissionJob> drainCompleted() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        std::vector<SubmissionJob> drained = std::move(completed_);
-        completed_.clear();
-        return drained;
-    }
-
 private:
     mutable std::mutex mutex_;
+    std::condition_variable cv_;
     std::deque<SubmissionJob> queue_;
-    std::vector<SubmissionJob> completed_;
     std::size_t max_pending_;
+    bool shutdown_ = false;
 };
 
+// ---------------------------------------------------------------------------
+// SubmissionService  (M12.6.4 — registry owner, state-transition authority)
+// ---------------------------------------------------------------------------
+
+/// Central service owning:
+///   - the in-memory submission registry
+///   - the bounded job queue
+///   - the evaluate() execution pipeline
+///
+/// State transitions are centralised here so that no other component mutates
+/// records_ directly.
+///
+/// The worker pool is NOT owned by SubmissionService.  It is constructed by
+/// the server entry-point and receives a reference to the service.
 class SubmissionService {
 public:
-    explicit SubmissionService(std::size_t queue_capacity = 0, std::size_t worker_count = 1);
+    explicit SubmissionService(std::size_t queue_capacity = 64);
 
+    // Execution pipeline (called by workers, may be called directly in tests).
     SubmissionResult evaluate(
         const std::string& solution_path,
         const TestSuite& testsuite,
         const ExecutionConfig& config
     );
 
+    // Admission — M12.6.1 safe ordering: registry insert before queue push.
     SubmissionRecord submit(const SubmissionRequest& request);
-    std::optional<SubmissionRecord> lookup(const std::string& submission_id) const;
-    bool processNext();
-    std::size_t pendingCount() const;
+
+    // Registry read (thread-safe).
+    std::optional<SubmissionRecord> lookup(const std::string& id) const;
+
+    // State-transition methods — called exclusively by workers.
+    // (M12.6.4 — workers must not touch records_ directly)
+    void markRunning(const std::string& id);
+    void markCompleted(const std::string& id, const SubmissionResult& result);
+    void markFailed(const std::string& id);
+
+    // Queue accessors used by WorkerPool.
+    SubmissionQueue& queue() { return queue_; }
+    std::size_t pendingCount() const { return queue_.pendingCount(); }
 
 private:
-    static std::string makeSubmissionId(std::uint64_t numeric_id);
+    static std::string makeSubmissionId();
 
     SubmissionQueue queue_;
-    std::size_t worker_count_;
-    mutable std::mutex records_mutex_;
+    mutable std::shared_mutex records_mutex_;
     std::unordered_map<std::string, SubmissionRecord> records_;
 };
 
-class SubmissionWorker {
+// ---------------------------------------------------------------------------
+// WorkerPool  (M12.6.2 / M12.6.6 — real background threads)
+// ---------------------------------------------------------------------------
+
+/// Manages a pool of background worker threads that each loop on
+/// queue.waitAndDequeue() and drive the full execution pipeline through
+/// SubmissionService.
+///
+/// Lifecycle:
+///   WorkerPool pool(service, N);
+///   pool.start();            // spawns N threads
+///   ...
+///   pool.stop();             // shutdown queue, join all threads
+///
+/// Workers are joined before stop() returns, ensuring no thread accesses the
+/// service after the pool is destroyed.
+class WorkerPool {
 public:
-    explicit SubmissionWorker(SubmissionQueue& queue) : queue_(&queue) {}
+    explicit WorkerPool(SubmissionService& service, std::size_t worker_count = 2);
 
-    bool processNext() {
-        if (queue_ == nullptr) {
-            return false;
-        }
+    // Non-copyable.
+    WorkerPool(const WorkerPool&) = delete;
+    WorkerPool& operator=(const WorkerPool&) = delete;
 
-        SubmissionJob job{};
-        if (!queue_->tryDequeue(job)) {
-            return false;
-        }
+    ~WorkerPool();
 
-        job.state = ExecutionState::Running;
-        SubmissionService service;
-        job.result = service.evaluate(
-            job.request.solution_path,
-            job.request.testsuite,
-            job.request.config
-        );
-        job.state = ExecutionState::Finished;
+    /// Spawn worker threads.  Must be called exactly once.
+    void start();
 
-        queue_->complete(job);
-        return true;
-    }
+    /// Signal shutdown, wake all blocked workers, join all threads.
+    /// Idempotent.
+    void stop();
+
+    std::size_t size() const { return workers_.size(); }
+    bool isRunning() const { return running_.load(); }
 
 private:
-    SubmissionQueue* queue_;
-};
+    /// The function executed by each worker thread.
+    void workerLoop();
 
-class SubmissionWorkerPool {
-public:
-    explicit SubmissionWorkerPool(SubmissionQueue& queue, std::size_t worker_count = 2)
-        : queue_(&queue) {
-        workers_.reserve(worker_count);
-        for (std::size_t i = 0; i < worker_count; ++i) {
-            workers_.emplace_back(*queue_);
-        }
-    }
-
-    std::size_t size() const {
-        return workers_.size();
-    }
-
-    std::size_t drainOnce() {
-        std::size_t processed = 0;
-        for (auto& worker : workers_) {
-            if (worker.processNext()) {
-                ++processed;
-            }
-        }
-        return processed;
-    }
-
-    std::size_t drainAll() {
-        std::size_t processed = 0;
-        std::size_t batch = drainOnce();
-        while (batch != 0) {
-            processed += batch;
-            batch = drainOnce();
-        }
-        return processed;
-    }
-
-private:
-    SubmissionQueue* queue_;
-    std::vector<SubmissionWorker> workers_;
+    SubmissionService& service_;
+    std::size_t worker_count_;
+    std::vector<std::thread> workers_;
+    std::atomic<bool> running_{false};
 };

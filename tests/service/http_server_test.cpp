@@ -11,7 +11,7 @@
 #include "api/http_server.hpp"
 
 TEST(HttpServer, ServesSubmissionRequestAndStopsCleanly) {
-    SubmissionService service(4, 1);
+    SubmissionService service(4);
     SubmissionApi api(service);
     HttpServer server(api, 18080);
     ASSERT_TRUE(server.start());
