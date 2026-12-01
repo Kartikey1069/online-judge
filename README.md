@@ -1,330 +1,367 @@
-Online Judge
 
-A production-oriented Online Judge built from scratch in Modern C++ on Linux.
+# Online Judge
+
+A Linux-based online judge and code-execution engine built in **Modern C++20**. The project focuses on the systems engineering behind safely compiling, running, and evaluating untrusted programs: process management, nonblocking I/O, resource limits, Linux isolation, bounded scheduling, and failure recovery.
+
+> **Project scope:** This repository currently contains a C++ execution/judging engine and a minimal HTTP submission API. It is an engineering project, not yet a complete public competitive-programming platform with user accounts, problem management, persistent storage, or a production deployment stack.
+
+## Highlights
+
+- **Linux process execution:** `fork()`, `exec*()`, `waitpid()`/`wait4()`, signals, and explicit descriptor ownership.
+- **Nonblocking standard I/O:** stdin, stdout, stderr, and sandbox control traffic are multiplexed using `poll()` to avoid pipe deadlocks.
+- **Execution limits:** Configurable CPU and wall-clock limits, memory accounting/enforcement foundations, and structured termination results.
+- **Linux sandbox:** User, mount, and PID namespaces; cgroup v2 containment; temporary execution root; `pivot_root()`; and `/proc` setup.
+- **Supervisor separation:** A dedicated sandbox Supervisor controls the untrusted workload and remains outside its execution cgroup.
+- **Submission pipeline:** Compilation, testcase execution, output judging, and fail-fast handling.
+- **Bounded scheduling:** FIFO submission queue, backpressure on admission, and a configurable worker pool.
+- **HTTP API:** Submit a source file and query submission lifecycle/results.
+- **Test coverage:** GoogleTest/GoogleMock unit, integration, fixture-based, and end-to-end tests.
+
+## Architecture
+
+```text
+                   HTTP Client
+                       |
+                       v
+                HTTP Server :8080
+                       |
+                       v
+                 Submission API
+                       |
+                       v
+                SubmissionService
+                 /             \
+                v               v
+        In-memory registry   Bounded FIFO queue
+                                  |
+                                  v
+                              WorkerPool
+                                  |
+                                  v
+                           Compiler (C++)
+                                  |
+                                  v
+                              TestRunner
+                              /        \
+                             v          v
+                       ProcessRunner   Judge
+                             |
+                             v
+                       Sandbox Supervisor
+                             |
+                   +---------+---------+
+                   |                   |
+              Execution cgroup     Control IPC
+                   |
+                   v
+          Untrusted program + descendants
+```
+
+### Component Responsibilities
+
+| Component | Responsibility |
+|---|---|
+| `HttpServer` | Accepts local HTTP requests and passes them to the API layer. |
+| `SubmissionApi` | Validates requests and maps them to service operations and HTTP responses. |
+| `SubmissionService` | Owns the in-memory submission registry, bounded queue, state transitions, and evaluation pipeline. |
+| `WorkerPool` | Runs background workers that dequeue and process submissions. |
+| `Compiler` | Compiles submitted C++ source into an executable. |
+| `TestRunner` | Runs a solution against testcases and stops after the first non-accepted result. |
+| `ProcessRunner` | Owns process creation, I/O, monitoring, timing, resource information, termination, and reaping. |
+| `Judge` | Interprets execution facts and compares output with expected output to produce a verdict. |
+| `Sandbox Supervisor` | Sets up and controls the isolated execution environment. |
+
+A deliberate design boundary separates **execution facts** from **judging semantics**: `ProcessRunner` reports what happened; `Judge` decides what that means.
+
+## Sandbox Design
+
+Submitted programs are not intended to execute directly inside the API process. The execution path uses a dedicated Supervisor and Linux isolation primitives.
+
+- **Namespaces:** User, mount, and PID namespaces.
+- **Filesystem isolation:** Per-execution temporary root, controlled runtime mounts, `pivot_root()`, and a sandbox-local `/proc`.
+- **Cgroups:** Cgroup v2 execution groups contain the submission and its descendants. The Supervisor remains outside the workload cgroup so it can control cleanup.
+- **Synchronization:** The child is held until its host PID has been attached to the execution cgroup.
+- **Structured IPC:** The runner and Supervisor exchange typed messages for readiness, setup failures, termination, and control.
+- **Lifecycle cleanup:** Child reaping, descriptor closure, process termination, cgroup cleanup, and rollback after partial setup.
+
+The sandbox is Linux-specific. Some operations depend on kernel configuration, cgroup delegation, namespace support, and host privileges.
+
+Running the application with elevated privileges during development does **not** mean submitted code should run as host root.
+
+## Tech Stack
+
+- **Language:** C++20
+- **Build system:** CMake 3.20+
+- **Operating system:** Linux
+- **Concurrency:** C++ threads, mutexes, condition variables, atomics, bounded producer/consumer queue
+- **Linux interfaces:** POSIX process APIs, pipes, `poll()`, signals, namespaces, cgroups v2, mount operations
+- **Testing:** GoogleTest and GoogleMock (fetched by CMake)
+
+## Getting Started
+
+### Requirements
 
-The project focuses on the engineering behind code execution rather than only the judging logic. It currently includes a Linux process-execution engine, resource-aware execution, a namespace/cgroup-based sandbox, structured execution results, and automated tests for process and lifecycle behavior.
+- Linux environment with a C++20 compiler (GCC or Clang)
+- CMake 3.20+
+- Git
+- Network access on the first configure/build if GoogleTest is not already available, because CMake fetches GoogleTest 1.17.0
+- For sandbox integration paths: a host with the required namespace and cgroup v2 capabilities/configuration
 
-Features
+A Linux VM or suitable Linux host is recommended for validating privileged sandbox behavior. WSL may support ordinary development and many tests, but privileged cgroup operations can be host-dependent.
 
-C++20 and CMake
+### Build
 
-Linux process execution with fork() and exec*()
-
-stdin/stdout/stderr redirection through pipes
-
-nonblocking I/O and poll()-based stream multiplexing
-
-large input/output handling
-
-binary output preservation
-
-process exit and signal handling
-
-wall-clock and CPU-time measurement
-
-CPU/time resource enforcement
-
-memory measurement/enforcement foundations
-
-explicit execution-limit configuration
-
-process-group/cgroup-based containment
-
-Linux user, mount, and PID namespaces
-
-filesystem isolation using a temporary root and pivot_root()
-
-/proc inside the execution environment
-
-dedicated sandbox Supervisor
-
-structured sandbox IPC
-
-execution IDs for lifecycle/resource correlation
-
-queue-based execution scheduling with bounded admission and queued cancellation
-
-submission worker pools for draining execution backlogs
-
-explicit sandbox setup failure stages
-
-bounded cleanup and failure recovery
-
-child reaping and zombie prevention
-
-dependency inversion through IProcessRunner and IJudge
-
-GoogleTest/GoogleMock-based testing
-
-Architecture
-
-The application-level execution pipeline is:
-
-SubmissionService
-        |
-        v
-     Compiler
-        |
-        v
-    TestRunner
-      /     \
-     v       v
-ProcessRunner Judge
-     |
-     v
-ExecutionResult
-     |
-     v
- JudgeResult
-     |
-     v
-SubmissionResult
-
-ProcessRunner is responsible for execution facts: process lifecycle, I/O, timing, resource information, signals, and failures.
-
-Judge is responsible for interpreting those facts and deciding the logical verdict.
-
-TestRunner coordinates execution against multiple test cases and stops at the first non-accepted result.
-
-Sandbox
-
-Untrusted code is not executed directly by the application process.
-
-The execution path uses a dedicated Supervisor and a Linux sandbox:
-
-ProcessRunner
-      |
-      v
-  Supervisor
-      |
-      v
-  Submission
-      |
-      +--> descendants
-      |
-      v
-Execution cgroup
-
-The Supervisor is deliberately outside the execution cgroup.
-
-The Submission and its descendants are placed inside the execution cgroup.
-
-This gives the system a controller/containment separation:
-
-Supervisor       = controller
-Execution cgroup = containment boundary
-Submission       = untrusted workload
-
-The child constructs its isolation environment using Linux namespaces and filesystem isolation. The current sandbox includes:
-
-user namespace and UID/GID mapping
-
-mount namespace
-
-private mount propagation
-
-temporary execution root
-
-bind mounts for the required runtime environment
-
-PID namespace
-
-pivot_root()
-
-/proc
-
-process/resource limits
-
-execve() of the submitted executable
-
-The parent uses a synchronization mechanism so the Submission cannot continue until its host PID has successfully been added to the execution cgroup.
-
-Process Execution
-
-The execution engine uses explicit Linux process primitives instead of shell-based process launching.
-
-fork()
-  |
-  +---- child
-  |      |
-  |      +-- configure descriptors
-  |      +-- sandbox setup
-  |      +-- exec()
-  |
-  +---- parent
-         |
-         +-- write input
-         +-- poll stdout/stderr/control
-         +-- monitor process
-         +-- collect result
-         +-- cleanup
-
-stdout and stderr are drained concurrently. This prevents a child from blocking when one pipe fills while the parent is waiting on another stream.
-
-Results
-
-Execution and judging are represented separately.
-
-An execution result contains facts such as:
-
-exit information
-
-stdout
-
-stderr
-
-execution time
-
-memory usage
-
-termination information
-
-execution status
-
-Execution status distinguishes conditions such as:
-
-Completed
-TimedOut
-Signaled
-SandboxFailure
-RunnerFailure
-Cancelled
-
-Sandbox setup failures also identify the stage and underlying error code.
-
-The Judge converts execution facts into a semantic verdict such as Accepted or Wrong Answer.
-
-Testing
-
-The project uses different testing strategies for different responsibilities.
-
-ProcessRunner
-
-Uses real Linux fixture programs to test:
-
-process creation
-
-stdin
-
-stdout
-
-stderr
-
-large I/O
-
-signals
-
-process termination
-
-lifecycle behavior
-
-sandbox coordination
-
-TestRunner
-
-Uses mocks for IProcessRunner and IJudge to test orchestration and fail-fast behavior without launching real processes.
-
-Judge
-
-Uses deterministic unit tests.
-
-Current validation
-
-The current WSL development environment has been validated with:
-
-ProcessRunner suite: 12 tests run, 11 passed, 1 skipped
-
-repository CTest: 1/1 test suite passed
-
-the skipped test is the privileged signal-termination case and is gated on whether the host can perform the required real cgroup.kill write
-
-The privileged signal path still needs validation on a root-capable host or privileged environment.
-
-Development
-
-The project is built with CMake.
-
-Typical development flow:
+```bash
+git clone https://github.com/Kartikey1069/online-judge.git
+cd online-judge
 
 cmake -S . -B build
-cmake --build build
-ctest --test-dir build
+cmake --build build -j
+```
 
-The exact executable/test target names are defined by the repository's CMake configuration.
+### Run Tests
 
-Sandbox tests may require elevated privileges depending on the host's cgroup and namespace configuration. The current development setup may therefore use a root-capable WSL shell or equivalent privileged environment when required.
+```bash
+ctest --test-dir build --output-on-failure
+```
 
-The submitted program itself is never intended to be launched through sudo.
+The test executable can also be run directly:
 
-Project Status
+```bash
+./build/oj_tests
+```
 
-The current milestone progression is:
+### Run the HTTP Server
 
-M1  Project Foundation              ✅
-M2  Linux Process Execution         ✅
-M3  Compiler + Judge                ✅
-M4  Test Infrastructure             ✅
-M5  Robust ProcessRunner             ✅
-M6  Testability & Dependency Inversion ✅
-M7  Execution Engine                 ✅
-M8  Resource & Security Foundations  ✅
-M9  Linux Sandbox                    ✅
-M10 Engine Testing & Hardening       ✅
-M11 Execution Scheduling & Orchestration ✅
+```bash
+./build/oj_server
+```
 
-M10 establishes a freeze point for the local execution engine. Later backend work should build on this execution boundary rather than mixing HTTP/API responsibilities into the low-level process runner.
+The server currently binds to:
 
-Future Direction
+```text
+127.0.0.1:8080
+```
 
-The planned system evolves toward:
+It starts a worker pool with **2 workers** and a queue capacity of **64 pending submissions** in the current server entry point.
 
-Client
-  |
-  v
-REST API
-  |
-  v
-SubmissionService
-  |
-  +---------> Database
-  |
-  v
-Job Queue
-  |
-  v
-Workers
-  |
-  v
-Sandbox
-  |
-  v
-TestRunner
- /       \
-v         v
-ProcessRunner  Judge
+Stop it with `Ctrl+C` or `SIGTERM`.
 
-Later milestones will cover:
+## HTTP API
 
-backend API
+The current API is intentionally small.
 
-persistence
+### Submit a Source File
 
-event-driven execution updates
+`POST /submissions`
 
-real-time client updates
+Headers:
 
-concurrent workers
+```http
+Content-Type: application/json
+```
 
-job queues and backpressure
+Body:
 
-distributed execution
+```json
+{
+  "source_path": "/absolute/path/to/solution.cpp"
+}
+```
 
-observability
+A successfully admitted submission returns **202 Accepted** with a submission record containing its ID and lifecycle state.
 
-performance engineering
+The API currently accepts a server-side filesystem path; it does not yet provide a source-code upload workflow.
 
-production deployment
+### Query a Submission
 
-M11 implementation and validation details are documented in [docs/m11_execution_scheduling_report.md](docs/m11_execution_scheduling_report.md). The privileged cgroup signal path remains host-gated and requires validation on a root-capable Linux host.
+`GET /submissions/{id}`
 
-The execution layer remains independent of HTTP, browsers, databases, and event transports.
+Returns the submission record, including its lifecycle state and (when completed) result information.
+
+### Current Lifecycle States
+
+- `QUEUED`
+- `RUNNING`
+- `COMPLETED`
+- `FAILED`
+
+A rejected admission is returned inline as an error response; `REJECTED` is not stored as a normal registry state.
+
+### Current API Limitations
+
+- The HTTP server binds to loopback (`127.0.0.1`), not a public interface.
+- Submission input is a local `source_path`, not an uploaded source payload.
+- The API currently constructs a placeholder testcase with empty input and expected output.
+- Submission records and queue state are in memory; they do not survive process restarts.
+- There is no authentication, authorization, user/problem model, persistent database, or public deployment configuration.
+- The current HTTP server handles clients synchronously; it is not yet a high-concurrency production HTTP stack.
+
+These limitations are important when interpreting performance results: benchmark the execution engine separately from the HTTP/API layer.
+
+## Testing and Validation
+
+The repository includes tests for:
+
+- Process creation, exit codes, signals, and lifecycle handling.
+- stdin/stdout/stderr, large I/O, binary output, and simultaneous streams.
+- Execution scheduling and cancellation-related behavior.
+- Queue capacity, blocking dequeue, shutdown, and worker lifecycle.
+- Submission admission ordering and lifecycle transitions.
+- Concurrent submissions and concurrent lookup.
+- HTTP server and submission API behavior.
+- End-to-end worker-to-submission execution.
+
+The repository's existing README records a WSL validation snapshot of **12 ProcessRunner tests (11 passed, 1 skipped)** and **1/1 CTest suite passed**.
+
+The skipped test requires a privileged cgroup signal operation and is host-capability-gated. Treat these as previously documented validation results, not as a fresh test run on every machine.
+
+Run the test commands above to obtain the current result in your environment.
+
+## Benchmarking and Performance Metrics
+
+No throughput, latency, or concurrency benchmark results are currently published in this repository.
+
+Do not claim a submissions-per-second figure until it has been measured on a documented machine and workload.
+
+An online judge should be benchmarked at multiple layers rather than using one headline number.
+
+### 1. Execution Performance
+
+| Metric | What it measures |
+|---|---|
+| Submission throughput | Completed submissions per second |
+| Queue wait time | Time from admission to worker start |
+| End-to-end latency | Time from submission admission to terminal result |
+| Compilation latency | Time spent compiling source |
+| Execution latency | Runtime of submitted programs, excluding compilation |
+| Sandbox startup overhead | Time to create namespaces, cgroup, filesystem, and start workload |
+| CPU overhead | CPU consumed by judge infrastructure versus workload |
+| Memory overhead | Peak resident memory of judge/worker and workload |
+
+### 2. Concurrency and Scalability
+
+Benchmark different worker configurations:
+
+| Workers | Experiment |
+|---|---|
+| 1 | Single-worker baseline |
+| 2 | Default configuration |
+| 4 | Moderate concurrency |
+| 8 | Higher concurrency |
+
+Measure:
+
+- Throughput (submissions/second).
+- p50, p95 and p99 submission latency.
+- Queue waiting time.
+- CPU utilization.
+- Memory consumption.
+- Queue rejection rate.
+
+### 3. Reliability
+
+Measure:
+
+- Number of zombie processes.
+- File descriptor leaks.
+- Cgroup cleanup success rate.
+- Failed submission recovery.
+- Worker crashes.
+- Timeout enforcement correctness.
+
+### 4. Security
+
+Test whether:
+
+- A program can escape its filesystem namespace.
+- A program can access host processes.
+- A program can fork indefinitely.
+- A program can exhaust memory.
+- A program can access forbidden syscalls.
+- Descendants are killed when execution terminates.
+
+### 5. Stress Testing
+
+| Experiment | Workload |
+|---|---|
+| Baseline | 1 submission |
+| Moderate | 10 concurrent submissions |
+| Heavy | 50 concurrent submissions |
+| Stress | 100 concurrent submissions |
+| Soak | Continuous submissions for 30 minutes |
+| I/O stress | Large stdin/stdout/stderr |
+| CPU stress | CPU-intensive programs |
+| Memory stress | Memory-intensive programs |
+
+These are proposed workloads, not claims that the current implementation has already passed them.
+
+### Benchmark Report Template
+
+Publish benchmark results with the hardware and software environment:
+
+```text
+Host CPU:
+Logical cores:
+RAM:
+Kernel:
+Distribution:
+Compiler + version:
+Build type:
+Worker count:
+Queue capacity:
+CPU / wall / memory limits:
+Workload mix:
+Number of submissions:
+
+Throughput (submissions/s):
+Queue wait p50 / p95 / p99:
+End-to-end p50 / p95 / p99:
+Compile p50 / p95 / p99:
+Execution p50 / p95 / p99:
+Peak memory:
+CPU utilization:
+Accepted / rejected:
+Timeouts / runtime errors:
+Leaked processes / cgroups / FDs:
+```
+
+### External Comparison
+
+Compare against your own baseline first:
+
+- Worker count 1 vs 2 vs 4.
+- Sandbox enabled vs a controlled unsandboxed test harness.
+- Before/after changes to the runner.
+- Different testcase sizes and execution profiles.
+
+For external comparisons, systems such as [Judge0](https://github.com/judge0/judge0) and [DOMjudge](https://github.com/DOMjudge/domjudge) can serve as architectural references.
+
+Their published performance numbers are not directly comparable unless the hardware, language, compiler flags, limits, and workload are equivalent.
+
+## Current Status and Roadmap
+
+The repository has a meaningful foundation in process execution, sandboxing, judging, bounded scheduling, worker orchestration, and a minimal HTTP interface.
+
+High-value next steps:
+
+1. Add a proper problem/testcase model and support multiple testcases through the API.
+2. Accept source uploads or use an isolated, validated source-storage mechanism instead of arbitrary server filesystem paths.
+3. Add persistence for submissions and results.
+4. Add authentication, authorization, request validation, and API-level rate limits.
+5. Harden the sandbox further: verify seccomp policy, network isolation, output limits, capability minimization, and crash recovery.
+6. Add structured logs and metrics for queue, compiler, runner, sandbox, and worker lifecycle.
+7. Build a reproducible benchmark harness and publish measured results.
+8. Validate privileged cgroup and signal paths on a capable Linux host.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Engineering Context](docs/context.md)
+
+## Contributing
+
+Contributions and engineering feedback are welcome.
+
+For changes to process execution or sandboxing, include tests for normal behavior, failure paths, resource cleanup, and host-capability-dependent behavior.
+
